@@ -117,8 +117,11 @@ failure so that "not created yet" can be recovered while a real fault is not.
 4. WHEN the failed body is not JSON, or carries no `error` object, THE SYSTEM
    SHALL fall back to the HTTP reason phrase rather than raising while
    raising.
-5. WHEN a successful response has an empty or non-JSON body THE SYSTEM SHALL
-   return an empty `AzureObject` rather than failing.
+5. WHEN a successful response has an empty body THE SYSTEM SHALL return an
+   empty `AzureObject`. WHEN a successful response has a non-empty body that is
+   not JSON (an intercepting proxy's page, a truncated body) THE SYSTEM SHALL
+   raise `AzureRequestError` with code `NonJsonResponseBody` carrying the raw
+   body, because an empty result would read as "no resources" (MYT-782).
 
 ### Requirement 5: Present ARM JSON as the SDK Presented It
 
@@ -145,8 +148,11 @@ unchanged.
 6. WHEN an attribute name begins with `_` THE SYSTEM SHALL raise
    `AttributeError`, so that copy, pickle, and inspect machinery does not see
    phantom attributes.
-7. THE SYSTEM SHALL wrap nested dicts and lists on access, and SHALL expose
-   `as_dict()` returning the plain wire-shaped dictionary.
+7. THE SYSTEM SHALL wrap nested dicts and lists on access, storing the wrapped
+   value back in place, so that an in-place edit through attribute access
+   (`obj.tags["k"] = "v"`, `nsg.security_rules.append(rule)`) changes the
+   object itself (MYT-773); and SHALL expose `as_dict()` returning the
+   wire-shaped dictionary.
 8. THE SYSTEM SHALL provide `resource_name_of(resource_id)` returning the
    trailing segment of a fully-qualified ARM resource id.
 
@@ -192,11 +198,18 @@ alike.
 7. WHEN the caller's timeout elapses THE SYSTEM SHALL raise
    `AzureOperationTimeout`, which is distinct from `AzureOperationError`
    because the operation may still be running.
-8. WHEN a monitor response carries no `status` field THE SYSTEM SHALL treat
-   the payload as the finished resource, which is how a `Location`-header
-   monitor answers once ready.
+8. WHEN the monitor came from the `Location` header THE SYSTEM SHALL read
+   progress from the status code (MYT-094): `202` means still running and
+   polling continues; `200`, `201` or `204` means finished, and the result is
+   the resource read back from the final URL for `PUT`/`PATCH`, otherwise the
+   monitor's body when it carries one, otherwise the initial response's body.
+   A failed status raises as any failed request does. WHEN an
+   `Azure-AsyncOperation` monitor body carries no `status` field THE SYSTEM
+   SHALL treat the payload as the finished resource.
 9. THE SYSTEM SHALL poll every 5 seconds and default the operation budget to
-   1800 seconds, both overridable.
+   1800 seconds, both overridable. WHEN a monitor response carries a numeric
+   `Retry-After` THE SYSTEM SHALL wait that many seconds instead, never past
+   the caller's deadline.
 
 ### Requirement 8: Address Every Resource Type Through One Collection Shape
 

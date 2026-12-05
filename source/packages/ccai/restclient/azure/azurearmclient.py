@@ -45,6 +45,16 @@ TERMINAL_SUCCESS = ("succeeded",)
 
 TERMINAL_FAILURE = ("failed", "canceled", "cancelled")
 
+# The two ARM operation monitors report progress differently: an
+# Azure-AsyncOperation URL answers a body carrying 'status', while a Location
+# URL answers by STATUS CODE (202 while running, 200/201/204 when finished).
+MONITOR_ASYNC_OPERATION = "azure-asyncoperation"
+
+MONITOR_LOCATION = "location"
+
+# The status code a Location monitor answers while the operation is running.
+LOCATION_STILL_RUNNING = 202
+
 
 class LroPoller:
     """
@@ -63,7 +73,8 @@ class LroPoller:
     def __init__(self, *, client: Any, resource: AzureObject,
                  monitor_url: Optional[str] = None,
                  final_url: Optional[str] = None,
-                 poll_interval: float = DEFAULT_POLL_INTERVAL_SECONDS
+                 poll_interval: float = DEFAULT_POLL_INTERVAL_SECONDS,
+                 monitor_kind: str = MONITOR_ASYNC_OPERATION
                  ) -> None:
         """
             Construct an LroPoller.
@@ -74,12 +85,17 @@ class LroPoller:
                 ``Azure-AsyncOperation`` or ``Location`` header.
             :param final_url: The URL to GET for the finished resource.
             :param poll_interval: Seconds between status checks.
+            :param monitor_kind: Which header supplied ``monitor_url``:
+                :data:`MONITOR_ASYNC_OPERATION` (progress is the body's
+                ``status``) or :data:`MONITOR_LOCATION` (progress is the
+                status code: 202 while running).
         """
         self._client = client
         self._resource: AzureObject = resource
         self._monitor_url: Optional[str] = monitor_url
         self._final_url: Optional[str] = final_url
         self._poll_interval: float = poll_interval
+        self._monitor_kind: str = monitor_kind
         return
 
     def done(self) -> bool:
@@ -115,13 +131,25 @@ class LroPoller:
         deadline = time.time() + budget
 
         while True:
-            payload = self._client.request_absolute(method="GET",
-                                                    url=self._monitor_url)
+            status_code, retry_after, payload = self._client.poll_operation(
+                url=self._monitor_url)
+
+            if self._monitor_kind == MONITOR_LOCATION:
+                if status_code != LOCATION_STILL_RUNNING:
+                    # 200/201 carry the result (or nothing), 204 nothing;
+                    # failures were already raised by the poll.
+                    rtnval = self._location_result(payload=payload)
+                    return rtnval
+                status = "Accepted (202)"
+                self._wait_before_next_poll(deadline=deadline, budget=budget,
+                                            last_status=status,
+                                            retry_after=retry_after)
+                continue
 
             status = payload.get("status", None)
             if status is None:
-                # A Location-header monitor answers with the resource itself
-                # once it is ready, and carries no status field.
+                # An Azure-AsyncOperation body always carries a status; one
+                # without it is taken as the resource itself.
                 self._resource = payload
                 rtnval = self._resource
                 return rtnval
@@ -142,19 +170,70 @@ class LroPoller:
                 err_msg = os.linesep.join(err_msg_lines)
                 raise AzureOperationError(err_msg, code=str(status))
 
-            if time.time() >= deadline:
-                err_msg_lines = [
-                    "Timed out waiting for an Azure long-running operation."
-                ]
-                err_msg_lines.append("LAST STATUS: {}".format(status))
-                err_msg_lines.append("WAITED: {:.0f}s".format(budget))
-                err_msg_lines.append(
-                    "The operation may still be running; this is a timeout, "
-                    "not a failure.")
-                err_msg = os.linesep.join(err_msg_lines)
-                raise AzureOperationTimeout(err_msg, code="Timeout")
+            self._wait_before_next_poll(deadline=deadline, budget=budget,
+                                        last_status=status,
+                                        retry_after=retry_after)
 
-            time.sleep(self._poll_interval)
+    def _wait_before_next_poll(self, *, deadline: float, budget: float,
+                               last_status: Any,
+                               retry_after: Optional[float]) -> None:
+        """
+            Raise when the caller's budget is spent, otherwise sleep until the
+            next poll.
+
+            :param deadline: The ``time.time()`` value the budget ends at.
+            :param budget: The caller's budget in seconds, for the message.
+            :param last_status: The last reported status, for the message.
+            :param retry_after: The monitor's ``Retry-After`` in seconds, or
+                None to use the poll interval.
+
+            :returns: ``None``
+
+            :raises: :class:`AzureOperationTimeout` when the budget is spent.
+        """
+        now = time.time()
+        if now >= deadline:
+            err_msg_lines = [
+                "Timed out waiting for an Azure long-running operation."
+            ]
+            err_msg_lines.append("LAST STATUS: {}".format(last_status))
+            err_msg_lines.append("WAITED: {:.0f}s".format(budget))
+            err_msg_lines.append(
+                "The operation may still be running; this is a timeout, "
+                "not a failure.")
+            err_msg = os.linesep.join(err_msg_lines)
+            raise AzureOperationTimeout(err_msg, code="Timeout")
+
+        interval = self._poll_interval
+        if retry_after is not None:
+            interval = retry_after
+
+        # Never sleep past the caller's deadline; the next pass reports the
+        # timeout if the operation is still running.
+        interval = min(interval, max(0.0, deadline - now))
+
+        time.sleep(interval)
+        return
+
+    def _location_result(self, *, payload: AzureObject) -> AzureObject:
+        """
+            Produce the result once a Location monitor reports completion.
+
+            :param payload: The monitor's final body, possibly empty.
+
+            :returns: The resource: read back from the resource URL for a
+                PUT/PATCH, otherwise the monitor's body when it carries one,
+                otherwise the initial response's body.
+        """
+        if self._final_url is not None:
+            rtnval = self._finished_resource()
+            return rtnval
+
+        if len(payload) > 0:
+            self._resource = payload
+
+        rtnval = self._resource
+        return rtnval
 
     def _finished_resource(self) -> AzureObject:
         """
@@ -300,6 +379,41 @@ class AzureArmClient:
         rtnval = self._decode(response=response, method=method, url=url)
         return rtnval
 
+    def poll_operation(self, *, url: str) -> Any:
+        """
+            GET a long-running-operation monitor URL, keeping what the
+            decoded body alone loses: the status code, which is how a
+            ``Location`` monitor reports progress, and ``Retry-After``.
+
+            :param url: The absolute monitor URL.
+
+            :returns: A ``(status_code, retry_after, payload)`` triple;
+                ``retry_after`` is seconds, or None when the header is absent
+                or not a number of seconds.
+
+            :raises: :class:`ResourceNotFoundError` on 404, otherwise
+                :class:`AzureRequestError` on a non-success status.
+        """
+        response = self._send(method="GET", url=url)
+
+        payload = self._decode(response=response, method="GET", url=url)
+
+        status_code = getattr(response, "status_code", 0)
+
+        retry_after = None
+        headers = getattr(response, "headers", None) or {}
+        found = self._header_of(headers=headers, name="retry-after")
+        if found is not None:
+            try:
+                retry_after = max(0.0, float(found.strip()))
+            except ValueError:
+                # An HTTP-date Retry-After is allowed by RFC 9110; the poll
+                # interval is used instead of parsing it.
+                retry_after = None
+
+        rtnval = (status_code, retry_after, payload)
+        return rtnval
+
     def _send(self, *, method: str, url: str,
               params: Optional[Dict[str, Any]] = None,
               body: Optional[Dict[str, Any]] = None,
@@ -334,6 +448,11 @@ class AzureArmClient:
             Validate and decode a response.
 
             :returns: The decoded body, empty when there is none.
+
+            :raises: :class:`AzureRequestError` for a non-success status, and
+                for a success response whose body is not JSON (an
+                intercepting proxy's HTML page, a truncated body), which must
+                not read as an empty answer.
         """
         status = getattr(response, "status_code", 0)
 
@@ -363,9 +482,20 @@ class AzureArmClient:
 
         try:
             decoded = response.json()
-        except Exception:
-            rtnval = AzureObject()
-            return rtnval
+        except ValueError as xcpt:
+            excerpt = text.strip()[:200]
+
+            err_msg_lines = ["The Azure Resource Manager answered with a "
+                             "body that is not JSON."]
+            err_msg_lines.append("METHOD: {}".format(method))
+            err_msg_lines.append("URL: {}".format(url))
+            err_msg_lines.append("STATUS: {}".format(status))
+            err_msg_lines.append("BODY: {}".format(excerpt))
+            err_msg = os.linesep.join(err_msg_lines)
+
+            raise AzureRequestError(err_msg, status_code=status,
+                                    code="NonJsonResponseBody",
+                                    body=text) from xcpt
 
         wrapped = wrap_azure_value(decoded)
         if isinstance(wrapped, AzureObject) is True:
@@ -452,9 +582,11 @@ class AzureArmClient:
         resource = self._decode(response=response, method=method, url=url)
 
         headers = getattr(response, "headers", None) or {}
+        monitor_kind = MONITOR_ASYNC_OPERATION
         monitor = self._header_of(headers=headers,
                                   name="azure-asyncoperation")
         if monitor is None:
+            monitor_kind = MONITOR_LOCATION
             monitor = self._header_of(headers=headers, name="location")
 
         final_url = None
@@ -465,7 +597,8 @@ class AzureArmClient:
 
         rtnval = LroPoller(client=self, resource=resource,
                            monitor_url=monitor, final_url=final_url,
-                           poll_interval=self._poll_interval)
+                           poll_interval=self._poll_interval,
+                           monitor_kind=monitor_kind)
         return rtnval
 
     def _header_of(self, *, headers: Any, name: str) -> Optional[str]:

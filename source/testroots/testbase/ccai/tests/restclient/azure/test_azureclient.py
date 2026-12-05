@@ -12,6 +12,7 @@ __credits__ = []
 
 
 import json
+import unittest.mock
 
 from typing import Any, Dict, List, Optional
 
@@ -192,6 +193,40 @@ def test_object_wraps_nested_lists():
     rules = obj.security_rules
     assert rules[0].name == "r1"
     assert rules[0].priority == 100
+    return
+
+
+def test_myt773_nested_attribute_mutation_is_kept():
+    vm = AzureObject({"tags": {"a": "1"},
+                      "properties": {"securityRules": []}})
+
+    vm.tags["b"] = "2"
+    vm.security_rules.append({"name": "r"})
+
+    # The SDK-era read-modify-write idiom must change the object that is
+    # sent back, not a temporary copy.
+    assert vm["tags"] == {"a": "1", "b": "2"}
+    assert vm["properties"]["securityRules"] == [{"name": "r"}]
+    return
+
+
+def test_myt773_attribute_access_returns_the_stored_object():
+    nsg = AzureObject({"properties": {"securityRules": [{"name": "r1"}]}})
+
+    rules = nsg.security_rules
+    rule = rules[0]
+
+    # Repeated access hands back the same objects, so a reference taken
+    # earlier stays live.
+    assert nsg.security_rules is rules
+    assert nsg.security_rules[0] is rule
+    assert isinstance(rule, AzureObject) is True
+
+    rule.priority = 100
+    rules.append({"name": "r2"})
+
+    assert nsg["properties"]["securityRules"][0]["priority"] == 100
+    assert nsg.security_rules[1].name == "r2"
     return
 
 
@@ -473,6 +508,189 @@ def test_location_header_is_used_when_there_is_no_async_operation():
     poller.result(60)
 
     assert poller.done() is False
+    return
+
+
+MONITOR = ("https://management.azure.com/subscriptions/sub-123/providers/"
+           "Microsoft.Resources/operationresults/abc?api-version=2021-04-01")
+
+
+class SequenceSession:
+    """
+        Replays responses in order, whatever the URL, and records each call.
+    """
+
+    def __init__(self, responses: List[FakeResponse]) -> None:
+        self.responses = list(responses)
+        self.calls: List[Dict[str, Any]] = []
+
+    def request(self, method: str, url: str, params=None, data=None,
+                headers=None, timeout=None) -> FakeResponse:
+        self.calls.append({"method": method, "url": url})
+        rtnval = self.responses.pop(0)
+        return rtnval
+
+
+def test_myt094_location_monitor_keeps_polling_while_202():
+    session = SequenceSession([
+        FakeResponse(status_code=202, headers={"Location": MONITOR}),
+        FakeResponse(status_code=202, headers={"Location": MONITOR}),
+        FakeResponse(status_code=202, headers={"Location": MONITOR}),
+        FakeResponse(status_code=200, payload={"id": "/x", "name": "done"}),
+    ])
+    client, session = _build_client(session)
+
+    poller = client.begin(method="DELETE",
+                          path="/subscriptions/sub-123/resourcegroups/rg",
+                          api_version="2021-04-01")
+    result = poller.result(timeout=5)
+
+    # A Location monitor reports progress by status code: two 202 "still
+    # running" answers, then the 200. One DELETE plus three GETs.
+    assert len(session.calls) == 4, session.calls
+    assert [call["method"] for call in session.calls[1:]] == ["GET"] * 3
+    assert result.name == "done"
+    return
+
+
+def test_myt094_location_monitor_204_finishes_with_the_initial_body():
+    session = SequenceSession([
+        FakeResponse(status_code=202, headers={"Location": MONITOR}),
+        FakeResponse(status_code=202),
+        FakeResponse(status_code=204),
+    ])
+    client, session = _build_client(session)
+
+    poller = client.begin(method="DELETE",
+                          path="/subscriptions/sub-123/resourcegroups/rg",
+                          api_version="2021-04-01")
+    result = poller.result(timeout=5)
+
+    assert len(session.calls) == 3
+    assert result == {}
+    return
+
+
+def test_myt094_location_monitor_put_reads_back_the_resource():
+    session = SequenceSession([
+        FakeResponse(status_code=202, headers={"Location": MONITOR}),
+        FakeResponse(status_code=202),
+        FakeResponse(status_code=200),
+        FakeResponse(payload={"name": "acct", "properties": {
+            "provisioningState": "Succeeded"}}),
+    ])
+    client, session = _build_client(session)
+
+    poller = client.begin(method="PUT", path="/storageAccounts/acct",
+                          api_version="2023-01-01", body={})
+    result = poller.result(timeout=5)
+
+    assert session.calls[-1]["url"].endswith(
+        "/storageAccounts/acct?api-version=2023-01-01")
+    assert result.provisioning_state == "Succeeded"
+    return
+
+
+def test_myt094_location_monitor_failure_raises():
+    session = SequenceSession([
+        FakeResponse(status_code=202, headers={"Location": MONITOR}),
+        FakeResponse(status_code=500, reason="Internal Server Error",
+                     payload={"error": {"code": "InternalError",
+                                        "message": "operation failed"}}),
+    ])
+    client, session = _build_client(session)
+
+    poller = client.begin(method="DELETE", path="/resourcegroups/rg",
+                          api_version="2021-04-01")
+
+    with testbase.raises(AzureRequestError) as caught:
+        poller.result(timeout=5)
+
+    assert caught.value.code == "InternalError"
+    return
+
+
+def test_myt094_location_monitor_still_202_at_the_deadline_times_out():
+    session = SequenceSession([
+        FakeResponse(status_code=202, headers={"Location": MONITOR}),
+        FakeResponse(status_code=202),
+    ])
+    client, session = _build_client(session)
+
+    poller = client.begin(method="DELETE", path="/resourcegroups/rg",
+                          api_version="2021-04-01")
+
+    with testbase.raises(AzureOperationTimeout):
+        poller.result(0)
+    return
+
+
+def test_location_monitor_waits_for_retry_after():
+    session = SequenceSession([
+        FakeResponse(status_code=202, headers={"Location": MONITOR}),
+        FakeResponse(status_code=202, headers={"Retry-After": "3"}),
+        FakeResponse(status_code=200),
+    ])
+    client, session = _build_client(session)
+
+    slept: List[float] = []
+    poller = client.begin(method="DELETE", path="/resourcegroups/rg",
+                          api_version="2021-04-01")
+    with unittest.mock.patch(
+            "ccai.restclient.azure.azurearmclient.time.sleep",
+            side_effect=slept.append):
+        poller.result(timeout=60)
+
+    # The client's poll interval is 0 here; the monitor asked for 3 seconds.
+    assert slept == [3.0]
+    return
+
+
+def test_poll_operation_reports_status_and_retry_after():
+    session = SequenceSession([
+        FakeResponse(status_code=202, headers={"Retry-After": "7"}),
+        FakeResponse(status_code=202, headers={
+            "Retry-After": "Fri, 31 Dec 1999 23:59:59 GMT"}),
+    ])
+    client, session = _build_client(session)
+
+    assert client.poll_operation(url=MONITOR) == (202, 7.0, {})
+    # An HTTP-date Retry-After falls back to the poll interval.
+    assert client.poll_operation(url=MONITOR) == (202, None, {})
+    return
+
+
+# ----------------------------------------------------------------------
+# non-JSON success bodies (MYT-782)
+# ----------------------------------------------------------------------
+
+def test_myt782_non_json_success_body_is_an_error():
+    client, session = _build_client()
+    session.queue(method="GET", match="/virtualNetworks",
+                  response=FakeResponse(
+                      status_code=200,
+                      text="<html><body>Proxy maintenance page</body></html>"))
+
+    with testbase.raises(AzureRequestError) as caught:
+        client.request(method="GET", path="/virtualNetworks",
+                       api_version="2023-05-01")
+
+    # An intercepting proxy's 200 page must not read as "no resources".
+    assert caught.value.code == "NonJsonResponseBody"
+    assert caught.value.status_code == 200
+    assert "Proxy maintenance page" in caught.value.body
+    return
+
+
+def test_empty_success_body_is_still_an_empty_object():
+    client, session = _build_client()
+    session.queue(method="DELETE", match="/vnets/a",
+                  response=FakeResponse(status_code=200, text=""))
+
+    result = client.request(method="DELETE", path="/vnets/a",
+                            api_version="2023-05-01")
+
+    assert result == {}
     return
 
 

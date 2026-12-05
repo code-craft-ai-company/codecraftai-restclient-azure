@@ -75,6 +75,32 @@ def wrap_azure_value(value: Any) -> Any:
     return rtnval
 
 
+def _wrap_in_place(value: Any) -> Any:
+    """
+        Wrap a stored value so that what attribute access returns is the
+        stored object, not a copy.
+
+        A plain dict becomes an :class:`AzureObject` (a new object, which the
+        caller stores back); a list keeps its identity and has its entries
+        wrapped in place, so a reference taken earlier stays the live one.
+
+        :param value: The stored value.
+
+        :returns: The wrapped value: the same list, a new
+            :class:`AzureObject` for a plain dict, or the value unchanged.
+    """
+    if isinstance(value, list) is True:
+        for index, item in enumerate(value):
+            wrapped = _wrap_in_place(item)
+            if wrapped is not item:
+                value[index] = wrapped
+        rtnval = value
+        return rtnval
+
+    rtnval = wrap_azure_value(value)
+    return rtnval
+
+
 class AzureObject(dict):
     """
         A ``dict`` of ARM JSON that is also attribute addressable, with
@@ -93,6 +119,12 @@ class AzureObject(dict):
             The top level wins so a resource's own ``id`` / ``name`` /
             ``location`` are never shadowed by a same-named property.
 
+            A dict or list value is wrapped once and stored back in place of
+            the plain value, so the object returned IS the stored one: the
+            SDK-era read-modify-write idiom (``vm.tags["k"] = "v"``,
+            ``nsg.security_rules.append(rule)``) changes this object, and so
+            the body that is sent back.
+
             :param name: The field name, in SDK or wire spelling.
 
             :returns: The wrapped field value, or ``None`` when absent.
@@ -102,9 +134,11 @@ class AzureObject(dict):
             # make copy/pickle/inspect machinery see phantom attributes.
             raise AttributeError(name)
 
-        found, value = self._lookup(name=name)
+        found, value, container, key = self._lookup(name=name)
         if found is True:
-            rtnval = wrap_azure_value(value)
+            rtnval = _wrap_in_place(value)
+            if rtnval is not value:
+                container[key] = rtnval
             return rtnval
 
         rtnval = None
@@ -117,17 +151,18 @@ class AzureObject(dict):
 
             :param name: The field name.
 
-            :returns: A ``(found, value)`` pair.
+            :returns: A ``(found, value, container, key)`` tuple, where
+                ``container[key]`` holds the value.
         """
         if dict.__contains__(self, name) is True:
-            rtnval = (True, dict.__getitem__(self, name))
+            rtnval = (True, dict.__getitem__(self, name), self, name)
             return rtnval
 
         wanted = normalize_name(name)
 
         for key in dict.keys(self):
             if normalize_name(key) == wanted:
-                rtnval = (True, dict.__getitem__(self, key))
+                rtnval = (True, dict.__getitem__(self, key), self, key)
                 return rtnval
 
         properties = None
@@ -138,14 +173,14 @@ class AzureObject(dict):
 
         if isinstance(properties, dict) is True:
             if name in properties:
-                rtnval = (True, properties[name])
+                rtnval = (True, properties[name], properties, name)
                 return rtnval
             for key in properties.keys():
                 if normalize_name(key) == wanted:
-                    rtnval = (True, properties[key])
+                    rtnval = (True, properties[key], properties, key)
                     return rtnval
 
-        rtnval = (False, None)
+        rtnval = (False, None, None, None)
         return rtnval
 
     def __setattr__(self, name: str, value: Any) -> None:
